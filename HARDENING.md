@@ -4,71 +4,164 @@
 
 > This file was generated automatically by the hardening agent.
 
-**Policy SHA:** `d636be7e43ef829af6e853da6b3c7566db9f72fe`
+**Policy SHA:** `374911c4be584df24e6da57af2d990570ef0f859`
 
 **Test Policy SHA:** `843adf9e4b8f85d0c08b27b9d0b09dd094b54702`
 
 **Harden Agent Version:** `2`
 
-Action **LizardByte--jellyfin-plugin-repo/v2026.602.212143** was hardened automatically. 3 finding(s) were identified and resolved across 3 iteration(s).
+Action **LizardByte--jellyfin-plugin-repo/v2026.602.212143** was hardened automatically. 5 finding(s) were identified and resolved across 1 iteration(s).
 
 ## Findings Fixed
 
 ### github-env-injection (severity: high)
 
-The 'Setup inputs' step writes multiple values derived from untrusted inputs (inputs.action, inputs.branch, inputs.gh_pages_url, inputs.plugin_url, inputs.repository, inputs.release_tag, inputs.zipfile, github.event.repository.full_name, github.event.repository.name, github.event.repository.html_url) to $GITHUB_OUTPUT via `echo "key=${VAR}" >> "${GITHUB_OUTPUT}"` without the required sanitization step (`printf '%s' "$VAR" | tr -d '\n\r'`). A newline injected into any of these values could allow an attacker to inject arbitrary key=value pairs into GITHUB_OUTPUT, potentially overwriting outputs consumed by later steps.
+Step 'Setup inputs' writes untrusted values to $GITHUB_OUTPUT without sanitizing them first (no printf '%s' ... | tr -d '\n\r'). The values come from inputs.* (INPUTS_ACTION, INPUTS_BRANCH, INPUTS_GH_PAGES_URL, INPUTS_REPOSITORY, INPUTS_RELEASE_TAG, INPUTS_ZIPFILE, INPUTS_PLUGIN_URL) and github.event.repository.* (SOURCE_REPOSITORY_NAME, SOURCE_REPOSITORY_URL), and some pass through shell variables (plugin_name, plugin_url, release_version, zipfile_name, zipfile_path). The block is: { echo "action=${INPUTS_ACTION}"; echo "branch=${INPUTS_BRANCH}"; ... } >> "${GITHUB_OUTPUT}". A value containing a newline can add arbitrary extra outputs.
 
 Locations:
 
-- `action.yml:100`
+- `action.yml:106`
 
 ### script-injection (severity: high)
 
-Sub-rule (a): The 'Install dependencies' step interpolates `${{ steps.setup-python.outputs.python-path }}` directly inside a `run:` shell command string. `steps.*.outputs.*` is a workflow-controllable context; any `${{ ... }}` expression inside a `run:` block is a script-injection risk because the value is substituted by the template engine before the shell ever sees it. Offending lines: `${{ steps.setup-python.outputs.python-path }} -m pip install --upgrade pip setuptools wheel` and `${{ steps.setup-python.outputs.python-path }} -m pip install -r requirements.txt`.
+Rule (b): step 'Setup inputs' expands workflow-controlled env vars without quotes. Examples: `case ${INPUTS_ACTION} in` (line 68), `plugin_name=$(echo ${SOURCE_REPOSITORY_NAME} | ...)` (lines 82, 84), `release_version=$(echo ${INPUTS_RELEASE_TAG} | sed 's/^v//')` (line 88), `repository_name=$(echo ${SOURCE_REPOSITORY_NAME} | ...)` (line 92) and `zipfile_name=$(basename ${INPUTS_ZIPFILE})` (line 96).
 
 Locations:
 
-- `action.yml:120`
-- `action.yml:121`
+- `action.yml:68`
+- `action.yml:82`
+- `action.yml:88`
+- `action.yml:96`
 
 ### script-injection (severity: high)
 
-Sub-rule (a): The 'JPRM repo' step interpolates multiple `${{ steps.inputs.outputs.* }}` and `${{ steps.setup-python.outputs.python-path }}` expressions directly inside a `run:` shell command string. These values originate from `inputs.*` and `github.*` contexts (forwarded through the first step's outputs), making them attacker-controllable. Offending expressions include: `${{ steps.setup-python.outputs.python-path }}`, `${{ steps.inputs.outputs.branch }}`, `${{ steps.inputs.outputs.action }}`, `${{ steps.inputs.outputs.gh_pages_url }}`, `${{ steps.inputs.outputs.plugin_url }}`, `${{ steps.inputs.outputs.zipfile_path }}`, `${{ steps.inputs.outputs.plugin_name }}`, `${{ steps.inputs.outputs.release_version }}`. An attacker controlling any of these values (e.g. via inputs.branch, inputs.plugin_url, inputs.release_tag, or the repository name) can inject arbitrary shell commands.
+Rule (a): step 'Install dependencies' puts an expression directly in run:, as in `${{ steps.setup-python.outputs.python-path }} -m pip install --upgrade pip setuptools wheel`.
 
 Locations:
 
-- `action.yml:128`
+- `action.yml:131`
+
+### script-injection (severity: high)
+
+Rule (a): step 'JPRM repo' puts many expressions directly in run:. Examples: `${{ steps.inputs.outputs.branch }}`, `if [ "${{ steps.inputs.outputs.action }}" == "add" ]`, `--url ${{ steps.inputs.outputs.gh_pages_url }}`, `--plugin-url ${{ steps.inputs.outputs.plugin_url }}`, `${{ steps.inputs.outputs.zipfile_path }}`, `${{ steps.inputs.outputs.plugin_name }}` and `${{ steps.inputs.outputs.release_version }}`. These outputs come from inputs.* and github.event data.
+
+Locations:
+
+- `action.yml:147`
+
+### prior-fix (severity: high)
+
+Carried forward from this version's previous harden, which fixed it; fix it again unless the code no longer has the problem. The previous harden changed action.yml without recording a finding for it, and this analysis reported nothing there. Re-apply its security changes unless the code no longer needs them. The previous patch:
+```diff
+diff --git a/action.yml b/action.yml
+index ce0e9c5..bdb2ee4 100644
+--- a/action.yml
++++ b/action.yml
+@@ -1,12 +1,9 @@
+----
+ name: "Jellyfin manifest manager"
+ description: "Update a Jellyfin manifest file in a GitHub repository, and publish to gh-pages."
+ author: "LizardByte"
+-
+ branding:
+   color: "green"
+   icon: "package"
+-
+ inputs:
+   action:
+     description: "The jprm action to perform. Choices are `add` or `remove`."
+@@ -45,10 +42,26 @@ inputs:
+     description: "The path to the plugin zip file. This will be evaluated if empty."
+     default: ""
+     required: false
+-
+ runs:
+   using: "composite"
+   steps:
+     - name: Setup inputs
+       id: inputs
+       shell: bash
+@@ -61,11 +74,11 @@ runs:
+         INPUTS_RELEASE_TAG: ${{ inputs.release_tag }}
+         INPUTS_ZIPFILE: ${{ inputs.zipfile }}
+         SOURCE_REPOSITORY: ${{ github.event.repository.full_name }}
+-        SOURCE_REPOSITORY_NAME: ${{ github.event.repository.name }}  # the repository running this action
++        SOURCE_REPOSITORY_NAME: ${{ github.event.repository.name }} # the repository running this action
+         SOURCE_REPOSITORY_URL: ${{ github.event.repository.html_url }}
+       run: |
+         # switch to ensure the action is valid
+-        case ${INPUTS_ACTION} in
++        case "${INPUTS_ACTION}" in
+           add)
+             ;;
+           remove)
+@@ -79,21 +92,21 @@ runs:
+ 
+         if [[ "${SOURCE_REPOSITORY}" =~ ^LizardByte/ ]]; then
+           # strip `-jellyfin` from the end of the name, if in the LizardByte org
+-          plugin_name=$(echo ${SOURCE_REPOSITORY_NAME} | sed 's/-jellyfin$//' | tr '[:upper:]' '[:lower:]')
++          plugin_name=$(echo "${SOURCE_REPOSITORY_NAME}" | sed 's/-jellyfin$//' | tr '[:upper:]' '[:lower:]')
+         else
+-          plugin_name=$(echo ${SOURCE_REPOSITORY_NAME} | tr '[:upper:]' '[:lower:]')
++          plugin_name=$(echo "${SOURCE_REPOSITORY_NAME}" | tr '[:upper:]' '[:lower:]')
+         fi
+ 
+         # release version, tag without v prefix
+-        release_version=$(echo ${INPUTS_RELEASE_TAG} | sed 's/^v//')
++        release_version=$(echo "${INPUTS_RELEASE_TAG}" | sed 's/^v//')
+ 
+         if [ -z "${INPUTS_ZIPFILE}" ]; then
+           # repository name in lowercase
+-          repository_name=$(echo ${SOURCE_REPOSITORY_NAME} | tr '[:upper:]' '[:lower:]')
++          repository_name=$(echo "${SOURCE_REPOSITORY_NAME}" | tr '[:upper:]' '[:lower:]')
+           zipfile_name=${repository_name}.zip
+           zipfile_path=${GITHUB_WORKSPACE}/${repository_name}.zip
+         else
+-          zipfile_name=$(basename ${INPUTS_ZIPFILE})
++          zipfile_name=$(basename "${INPUTS_ZIPFILE}")
+           zipfile_path=${INPUTS_ZIPFILE}
+         fi
+ 
+@@ -103,72 +116,89 @@ runs:
+           plugin_url=${INPUTS_PLUGIN_URL}
+         fi
+ 
++        safe_action=$(printf '%s' "${INPUTS_ACTION}" | tr -d '\n\r')
++        safe_branch=$(printf '%s' "${INPUTS_BRANCH}" | tr -d '\n\r')
++        safe_gh_pages_url=$(printf '%s' "${INPUTS_GH_PAGES_URL}" | tr -d '\n\r')
++        safe_plugin_name=$(printf '%s' "${plugin_name}" | tr -d '\n\r')
++        safe_plugin_url=$(printf '%s' "${plugin_url}" | tr -d '\n\r')
++        safe_repository=$(printf '%s' "${INPUTS_REPOSITORY}" | tr -d '\n\r')
++        safe_release_tag=$(printf '%s' "${INPUTS_RELEASE_TAG}" | tr -d '\n\r')
++        safe_release_version=$(printf '%s' "${release_version}" | tr -d '\n\r')
++        safe_source_repository=$(printf '%s' "${SOURCE_REPOSITORY_NAME}" | tr -d '\n\r')
++        safe_zipfile_name=$(printf '%s' "${zipfile_name}" | tr -d '\n\r')
++        safe_zipfile_path=$(printf '%s' "${zipfile_path}" | tr -d '\n\r')
+         {
+-          echo "action=${INPUTS_ACTION}"
+-          echo "branch=${INPUTS_BRANCH}"
+-          echo "gh_pages_url=${INPUTS_GH_PAGES_URL}"
+-          echo "plugin_name=${plugin_name}"
+-          echo "plugin_url=${plugin_url}"
+-          echo "repository=${INPUTS_REPOSITORY}"
+-          echo "release_tag=${INPUTS_RELEASE_TAG}"
+-          echo "release_version=${release_version}"
+-          echo "source_repository=${SOURCE_REPOSITORY_NAME}"
+-          e
+... (truncated)
+```
+
+Locations:
+
+- `action.yml`
 
 ## Iteration Notes
 
 ### Iteration 1
 
-**Fixes applied:** github-env-injection, script-injection
+**Fixes applied:** github-env-injection, script-injection, prior-fix
 
 **Notes:**
 
-Fixed three findings in action.yml: (1) github-env-injection: Added printf '%s' | tr -d '\n\r' sanitization for all 11 values written to GITHUB_OUTPUT in the 'Setup inputs' step, preventing newline injection attacks. (2) script-injection in 'Install dependencies': Moved ${{ steps.setup-python.outputs.python-path }} into an env var PYTHON_PATH and referenced it as "$PYTHON_PATH" in the shell script. (3) script-injection in 'JPRM repo': Moved all ${{ steps.setup-python.outputs.python-path }} and ${{ steps.inputs.outputs.* }} expressions into env vars (PYTHON_PATH, JPRM_ACTION, JPRM_BRANCH, JPRM_GH_PAGES_URL, JPRM_PLUGIN_URL, JPRM_ZIPFILE_PATH, JPRM_PLUGIN_NAME, JPRM_RELEASE_VERSION) and referenced them as quoted shell variables in the run script.
-
-### Iteration 2
-
-**Fixes applied:** script-injection
-
-**Notes:**
-
-Fixed 5 unquoted variable expansions in the 'Setup inputs' run block of action.yml:
-1. `echo ${SOURCE_REPOSITORY_NAME} | sed 's/-jellyfin$//'` → `echo "${SOURCE_REPOSITORY_NAME}" | sed ...`
-2. `echo ${SOURCE_REPOSITORY_NAME} | tr '[:upper:]' '[:lower:]'` (else branch) → `echo "${SOURCE_REPOSITORY_NAME}" | tr ...`
-3. `echo ${INPUTS_RELEASE_TAG} | sed 's/^v//'` → `echo "${INPUTS_RELEASE_TAG}" | sed ...`
-4. `echo ${SOURCE_REPOSITORY_NAME} | tr '[:upper:]' '[:lower:]'` (zipfile branch) → `echo "${SOURCE_REPOSITORY_NAME}" | tr ...`
-5. `basename ${INPUTS_ZIPFILE}` → `basename "${INPUTS_ZIPFILE}"`
-
-All variables were already loaded from the env block (not inline ${{ }} expressions), but the unquoted expansions allowed word splitting and glob expansion from attacker-controlled values. Double-quoting prevents shell metacharacters from being interpreted.
-
-### Iteration 3
-
-**Fixes applied:** script-injection
-
-**Notes:**
-
-Fixed the unquoted case statement subject in the 'Setup inputs' step of action.yml. Changed `case ${INPUTS_ACTION} in` to `case "${INPUTS_ACTION}" in` at line 63. While bash's case statement doesn't perform word-splitting on the subject, it does perform glob expansion on unquoted values, and the security rules require all env vars holding workflow-controllable data to be double-quoted inside run: scripts.
+All the fixes are in action.yml. In the 'Setup inputs' step, the workflow-controlled values the scan flagged are now in double quotes: the case statement and the echo and basename calls. Every value written to GITHUB_OUTPUT now has its newlines stripped first (printf '%s' | tr -d '\n\r'), which re-applies the previous harden's changes. In the 'Install dependencies' and 'JPRM repo' steps, the python path and the steps.inputs.outputs.* values moved into each step's env: block and are used as double-quoted variables. Each of these is a single value, not a list, so quoting them doesn't change the commands' arguments. Nothing was run to test the changes.
 
